@@ -148,6 +148,14 @@ async function executeTimeAction(action: any): Promise<string> {
     return '';
 }
 
+// HTTP-версия (локально или через ZeroTier) ходит к моделям напрямую,
+// без Netlify-функций и без Cloudflare-туннеля.
+function isLocalMode(): boolean {
+    return window.location.protocol === 'http:' ||
+        window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1';
+}
+
 const TTS_CONFIG = {
     model: 'gemini-2.5-flash-preview-tts',
     temperature: 0.7,
@@ -368,7 +376,7 @@ async function callGeminiAPI(prompt: string, options: {
   }
 
   // Check if we're running locally (development mode)
-  const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const isLocalDev = isLocalMode();
 
   if (isLocalDev) {
     // LOCAL DEVELOPMENT: Use direct API calls with environment variables
@@ -1500,9 +1508,11 @@ async function speak(text: string) {
 
 // Spark TTS: клон голоса через гейтвей DGX (OpenAI-совместимый /v1/audio/speech)
 // https-страница (Netlify) не может звать http://LAN (mixed content) — идём через туннель
-const GATEWAY_HTTPS_URL = 'https://dig-investment-satisfy-pencil.trycloudflare.com';
+const GATEWAY_HTTPS_URL = 'https://naturally-soap-libraries-tackle.trycloudflare.com';
 function gatewayBase(): string {
-    return location.protocol === 'https:' ? GATEWAY_HTTPS_URL : 'http://192.168.1.201:8000';
+    if (location.protocol === 'https:') return GATEWAY_HTTPS_URL;
+    if (location.hostname.startsWith('10.111.173.')) return 'http://10.111.173.201:8000';
+    return 'http://192.168.1.201:8000';
 }
 
 // Прогрев выбранного движка Spark-TTS при открытии страницы: qwen грузится ~30 с,
@@ -1586,7 +1596,7 @@ async function speakWithSpark(text: string, engine: 'qwen' | 'silero' = 'qwen') 
 async function speakWithGemini(text: string) {
     try {
         // Check if we're running locally (development mode)
-        const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        const isLocalDev = isLocalMode();
 
         if (isLocalDev) {
             // LOCAL DEVELOPMENT: Use direct Google Cloud Text-to-Speech API
@@ -1922,7 +1932,7 @@ async function speakWithPiper(text: string) {
 
 async function performGoogleSearch(query: string): Promise<string> {
     // Check if we're running locally (development mode)
-    const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const isLocalDev = isLocalMode();
 
     if (isLocalDev) {
         // LOCAL DEVELOPMENT: Use direct Google Custom Search API
