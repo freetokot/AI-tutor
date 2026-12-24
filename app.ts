@@ -54,6 +54,100 @@ const LLM_CONFIG = {
     }],
 };
 
+// --- Экранное время: копилка начислений и управление через Вики ---
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'https://pbrfmxxudaouvmqyiutl.supabase.co';
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBicmZteHh1ZGFvdXZtcXlpdXRsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDEzMTI1NTgsImV4cCI6MjA1Njg4ODU1OH0.is8qhG7QB_jsXCQ_mctGb8OiGg-9fcTw3WsaxbgDEdw';
+
+const TIME_PROMPT = `
+8. Управление экранным временем:
+У Андрея есть копилка минут за прохождение учебных игр. В контексте ниже — список начислений (id, дата, игра, очки, минуты, статус) и запрещённые окна.
+Ты можешь включить начисление или отказать:
+- включить: добавь в JSON поле "action": {"type": "approve_time_credit", "id": <id>}
+- отказать: "action": {"type": "deny_time_credit", "id": <id>, "reason": "..."}
+Правила:
+- Включай время только по просьбе Андрея.
+- Во время уроков и обеда (запрещённые окна) включать нельзя — вежливо откажи и объясни.
+- Если Андрей просит включить, а начислений нет — скажи, что копилка пуста.
+- Не выдумывай id и минуты, бери только из контекста.
+- У разных игр могут быть разные бонусы — смотри контекст.
+`;
+
+async function supabaseRequest(path: string, options: RequestInit = {}): Promise<any> {
+    const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        ...options,
+        headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            'Content-Type': 'application/json',
+            ...(options.headers || {}),
+        },
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(text || `Supabase error ${response.status}`);
+    return text ? JSON.parse(text) : null;
+}
+
+async function fetchTimeCredits(): Promise<{ credits: any[]; settings: any | null; bonuses: any[] }> {
+    const [credits, settings, bonuses] = await Promise.all([
+        supabaseRequest('time_credits?select=*&order=created_at.desc&limit=20'),
+        supabaseRequest('time_credit_settings?select=*&id=eq.1'),
+        supabaseRequest('time_credit_bonuses?select=*&order=topic.asc').catch(() => []),
+    ]);
+    return { credits: credits || [], settings: (settings && settings[0]) || null, bonuses: bonuses || [] };
+}
+
+function buildTimeContext(credits: any[], settings: any | null, bonuses: any[] = []): string {
+    const lines: string[] = ['Копилка экранного времени Андрея:'];
+    if (!credits.length) {
+        lines.push('- Начислений пока нет.');
+    } else {
+        for (const c of credits) {
+            const when = new Date(c.created_at).toLocaleString('ru-RU');
+            const game = c.gamename ? `Кто хочет стать ${c.gamename}?` : (c.topic || 'игра');
+            lines.push(`- id=${c.id}: ${when}, ${game}, очки=${c.score}, +${c.minutes} мин, статус=${c.status}${c.note ? `, причина=${c.note}` : ''}`);
+        }
+    }
+    if (settings) {
+        lines.push(`Настройки: минут за прохождение=${settings.minutes_per_completion}, часовой пояс=${settings.timezone}.`);
+        const blackout = settings.blackout || [];
+        if (blackout.length) {
+            lines.push('Запрещённые окна (в это время включать нельзя):');
+            for (const w of blackout) {
+                const days = (w.days && w.days.length) ? w.days.join(',') : 'каждый день';
+                lines.push(`- дни ${days}: ${w.start}-${w.end} (${w.reason || 'уроки/обед'})`);
+            }
+        } else {
+            lines.push('Запрещённые окна не заданы.');
+        }
+    }
+    if (bonuses.length) {
+        lines.push('Бонусы по играм (минут за прохождение):');
+        for (const b of bonuses) {
+            lines.push(`- ${b.topic}: +${b.minutes} мин`);
+        }
+    }
+    return lines.join('\n');
+}
+
+async function executeTimeAction(action: any): Promise<string> {
+    if (!action || typeof action !== 'object') return '';
+    if (action.type === 'approve_time_credit') {
+        const result = await supabaseRequest('rpc/approve_time_credit', {
+            method: 'POST',
+            body: JSON.stringify({ credit_id: Number(action.id) }),
+        });
+        return `Время включено: +${result?.minutes ?? '?'} мин (id=${action.id}).`;
+    }
+    if (action.type === 'deny_time_credit') {
+        await supabaseRequest('rpc/deny_time_credit', {
+            method: 'POST',
+            body: JSON.stringify({ credit_id: Number(action.id), reason: action.reason || null }),
+        });
+        return `Отказано (id=${action.id})${action.reason ? `: ${action.reason}` : ''}.`;
+    }
+    return '';
+}
+
 const TTS_CONFIG = {
     model: 'gemini-2.5-flash-preview-tts',
     temperature: 0.7,
@@ -787,10 +881,19 @@ sendBtn.addEventListener('click', async () => {
                 chatDiv.scrollTop = chatDiv.scrollHeight;
             }
 
+            let timeContext = '';
+            try {
+                const { credits, settings, bonuses } = await fetchTimeCredits();
+                timeContext = buildTimeContext(credits, settings, bonuses);
+            } catch (e) {
+                console.error('Failed to load time credits:', e);
+            }
+            const systemPrompt = `${LLM_CONFIG.systemPrompt}\n\n${TIME_PROMPT}\n\n${timeContext}`;
+
             // Use secure Netlify function instead of direct API call
             const data = await callGeminiAPI(message, {
             model: currentModelConfig.model,
-            systemPrompt: LLM_CONFIG.systemPrompt,
+            systemPrompt,
             temperature: LLM_CONFIG.temperature,
             useTools: currentModelConfig.provider === 'google',
             provider: currentModelConfig.provider, // <-- ADD THIS LINE
@@ -918,6 +1021,15 @@ sendBtn.addEventListener('click', async () => {
                     console.log(`Retrying message (attempt ${retryCount + 1}/${maxRetries})`);
                     await new Promise(resolve => setTimeout(resolve, 1000)); // Wait 1 second before retry
                     return sendMessageWithRetry(message, retryCount + 1);
+                }
+            }
+
+            if (dualOutput?.action) {
+                try {
+                    const actionResult = await executeTimeAction(dualOutput.action);
+                    if (actionResult) addMessage('bot', actionResult, true);
+                } catch (e) {
+                    addMessage('bot', `Не удалось выполнить действие: ${(e as Error).message}`, true);
                 }
             }
 
@@ -1246,7 +1358,7 @@ function pumpTTSQueue() {
 }
 
 // Извлекает двойной вывод LLM: {"speak": "...", "show": "..."}
-function parseDualOutput(raw: string): { speak: string; show: string } | null {
+function parseDualOutput(raw: string): { speak: string; show: string; action?: any } | null {
     if (!raw) return null;
     const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
     const candidate = fenced ? fenced[1] : raw;
@@ -1257,7 +1369,7 @@ function parseDualOutput(raw: string): { speak: string; show: string } | null {
         const obj = JSON.parse(candidate.slice(start, end + 1));
         if (obj && typeof obj.speak === 'string' && typeof obj.show === 'string'
             && obj.speak.trim() && obj.show.trim()) {
-            return { speak: obj.speak, show: obj.show };
+            return { speak: obj.speak, show: obj.show, action: obj.action };
         }
     } catch (_) { /* не JSON — обычный текст, вернём null */ }
     return null;
